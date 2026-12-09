@@ -27,16 +27,6 @@ impl EntryState {
             EntryState::Unknown => "unknown",
         }
     }
-    pub fn from_str(s: &str) -> Self {
-        match s {
-            "conflict" => EntryState::Conflict,
-            "left" => EntryState::Left,
-            "right" => EntryState::Right,
-            "diff" => EntryState::Diff,
-            "ok" => EntryState::Ok,
-            _ => EntryState::Unknown,
-        }
-    }
     pub fn label(self) -> &'static str {
         match self {
             EntryState::Conflict => "冲突",
@@ -80,12 +70,19 @@ impl Filters {
     pub fn is_dir_excluded(&self, name: &str) -> bool {
         let n = name.to_ascii_lowercase();
         Self::RESERVED_DIRS.iter().any(|d| n == *d)
-            || self.exclude_dirs.iter().any(|d| d.to_ascii_lowercase() == n)
+            || self
+                .exclude_dirs
+                .iter()
+                .any(|d| d.to_ascii_lowercase() == n)
     }
     pub fn is_file_excluded(&self, name: &str) -> bool {
         let n = name.to_ascii_lowercase();
         if let Some(ext) = n.rsplit_once('.').map(|(_, e)| e.to_string()) {
-            if self.exclude_ext.iter().any(|e| e.to_ascii_lowercase() == ext) {
+            if self
+                .exclude_ext
+                .iter()
+                .any(|e| e.to_ascii_lowercase() == ext)
+            {
                 return true;
             }
         }
@@ -208,11 +205,20 @@ pub struct CompareResult {
     pub volume_message: String,
     pub compare_rule: String,
     pub warnings: Vec<String>,
+    /// 扫描期间的非符号链接读取错误（最多若干条，供界面定位问题）。
+    #[serde(default)]
+    pub scan_errors: Vec<String>,
     pub scanned_files: usize,
     pub skipped_links: usize,
-    /// 扫描是否被取消或因异常提前结束。true 时结果不完整，必须禁止据此执行备份。
+    /// 比对时目标盘可用字节数，用于底部状态栏直接展示。
+    #[serde(default)]
+    pub target_free_bytes: u64,
+    /// 扫描因取消或超过安全上限提前结束。true 时任何模式都禁止据此执行备份。
     #[serde(default)]
     pub aborted: bool,
+    /// 有目录/条目无法读取，结果可能缺少内容；镜像模式必须据此阻断删除。
+    #[serde(default)]
+    pub scan_incomplete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,6 +280,9 @@ pub struct BackupResult {
     pub finished_at: i64,
     pub baseline_updated: bool,
     pub aborted_reason: String,
+    /// 自动保存到应用数据目录的执行报告路径；为空表示未生成。
+    #[serde(default)]
+    pub report_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

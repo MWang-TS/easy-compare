@@ -14,8 +14,10 @@
 - **单行选中**：文件行选自身，目录行选整棵子树（折叠状态下同样生效）；状态列右侧「复制」列可一键把该行置为当前选择并打开预演清单。
 - **虚拟滚动**：只渲染一屏多一点的 DOM，16800 个文件时约 24 行。
 - **筛选与搜索**：只看差异、按状态筛选、文件名搜索；过滤规则支持扩展名、通配符、目录名，随会话持久化。
-- **预演 → 确认 → 执行**：预演不产生任何写入，确认后逐项执行并回传进度，单项失败不中断整批。
-- **其他**：结果报告导出（JSON）、会话持久化、盘符变化后按卷标识重新绑定、深浅色主题、自绘标题栏。
+- **预演 → 确认 → 执行**：预演不产生任何写入，确认后逐项执行并回传进度，单项失败不中断整批；执行中可取消（当前项完成后生效）。
+- **空目录同步**：仅源端存在的空文件夹会生成 `mkdir` 动作，备份后目标端目录结构完整。
+- **可审计**：每次执行自动保存 JSON 报告到应用数据目录；失败项可一键重试。
+- **其他**：结果报告导出（JSON）、会话持久化、盘符变化后按卷标识重新绑定、深浅色主题（跨启动记忆）、自绘标题栏、目标盘可用空间展示、扫描警告与读取错误详情。
 
 ## 六态状态机
 
@@ -35,9 +37,11 @@
 ## 安全约束
 
 1. **默认不删除**。`mirrorMode` 默认关闭；开启需在预演对话框勾选并二次确认，确认框逐条列出待移除文件。待删项移入目标盘 `.easy-compare/versions/<时间戳>/deleted/`，不直接抹除。
-2. **覆盖前留旧版**。`keepOldVersions` 默认开启，旧文件按相对路径移入 `.easy-compare/versions/<时间戳>/replaced/`。写入采用「同目录临时文件 → 设置修改时间 → 原子替换」。
+2. **覆盖前留旧版**。`keepOldVersions` 默认开启，旧文件按相对路径移入 `.easy-compare/versions/<时间戳>/replaced/`。写入采用「目标盘内部临时文件 → 设置修改时间 → 原子替换」，临时文件不会散落在用户目录里。
 3. **路径与卷校验**。前端只传会话标识、相对路径与开关，绝对路径到磁盘的映射全部在 Rust 侧完成；`safe_rel` 拒绝 `..`、绝对路径与盘符。会话记录目标卷序列号 + 卷标，**预演时、执行前、每写一项前**都重新校验，不匹配即拒绝写入。
-4. **不完整比对禁止执行**。扫描被取消或中断时结果带 `aborted` 标记，不会生成可执行计划。
+4. **不完整比对分级处置**。扫描被取消或超过安全上限时结果带 `aborted` 标记，任何模式都不会生成可执行计划；单个目录/条目无法读取时结果带 `scanIncomplete` 标记：普通备份仍可继续（最多漏备并给出警告），**镜像模式一律阻断**，避免把漏扫文件误判成「仅目标有」而删除。
+5. **执行期复检**。执行前校验卷标识；每写一项前再次校验卷标识与目标盘可用空间；可在进度弹窗中取消备份，已完成的写入不回滚。
+6. **基线不夸大成功**。执行后以源端全量快照重建基线，但只有成功写入的项与本来就已同步的项会进入基线；失败、取消或中途暂停而未处理的计划项会被剔除，下次仍按差异处理。
 
 ## 快速开始
 
@@ -62,12 +66,24 @@ npm run dev      # 开发模式
 npm run build    # 生成安装包到 src-tauri/target/release/bundle/
 ```
 
+> 打包工具缓存：`tauri.conf.json` 已设置 `bundle.useLocalToolsDir = true`，NSIS 3.11、`nsis_tauri_utils` 与 WiX 3.14 会缓存到 `src-tauri/target/.tauri/`，后续打包不再联网。
+>
+> 首次打包需要下载的三个官方文件（SHA 已校验）：
+>
+> | 工具 | 地址 | 放置位置 |
+> |---|---|---|
+> | NSIS 3.11 | `https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip` | 解压后把 `nsis-3.11/` 重命名为 `.tauri/NSIS/` |
+> | NSIS 插件 | `https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.5.3/nsis_tauri_utils.dll` | `.tauri/NSIS/Plugins/x86-unicode/additional/` |
+> | WiX 3.14 | `https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip` | 解压到 `.tauri/WixTools314/` |
+>
+> 下载过程在 GitHub 上可能较慢且 Tauri 不显示进度，属正常现象。
+
 产物：
 
 | 产物 | 路径 |
 |---|---|
-| NSIS 安装版（推荐） | `src-tauri/target/release/bundle/nsis/Easy Compare_0.0.1_x64-setup.exe` |
-| MSI 安装版 | `src-tauri/target/release/bundle/msi/Easy Compare_0.0.1_x64_en-US.msi` |
+| NSIS 安装版（推荐） | `src-tauri/target/release/bundle/nsis/Easy Compare_0.1.0_x64-setup.exe` |
+| MSI 安装版 | `src-tauri/target/release/bundle/msi/Easy Compare_0.1.0_x64_en-US.msi` |
 | 免安装主程序 | `src-tauri/target/release/easy-compare.exe` |
 
 ### 只看界面
@@ -117,6 +133,7 @@ easy-compare/
 | `rebind_target` | 盘符变化后按卷标识识别同一卷；不匹配须显式强制重绑 |
 | `compare` | 后台递归扫描，增量回传 `scan-progress`，六态比对，支持取消 |
 | `cancel_scan` | 置取消标志 |
+| `cancel_backup` | 取消正在执行的备份（当前项完成后生效，已完成项不回滚） |
 | `verify_hashes` | 仅对选中项计算 SHA-256，不触发全量重算 |
 | `create_plan` | 生成预演计划，复算容量与空间；计划留在 Rust 侧，只回传 id |
 | `execute_backup` | 一次性令牌执行，逐项进度事件 |
@@ -133,10 +150,21 @@ easy-compare/
 ```
 <目标目录>/.easy-compare/
 ├── baseline.json                源端基线（含卷标识）
+├── tmp/                         复制临时文件（进程异常结束后下次备份自动清理）
 └── versions/<时间戳>/
     ├── replaced/                被覆盖的旧文件
     └── deleted/                 镜像模式下移除的文件
 ```
+
+版本批次默认只保留最近 10 批（`backup::VERSION_KEEP_BATCHES`），更新批次会自动清理更旧目录；当前批次永远保留。
+
+应用数据目录还会自动保存每次执行的报告：
+
+```
+<应用数据目录>/reports/report-<时间戳>-<计划ID>.json
+```
+
+报告默认只保留最近 50 份（`backup::REPORT_KEEP_FILES`），更新报告会自动清理更旧的。
 
 基线优先写目标盘；目标盘不可写时降级到应用数据目录并在界面提示。基线中的卷标识与当前会话不一致时会被忽略并提示。
 
@@ -146,4 +174,5 @@ easy-compare/
 - **卷标识稳定性**：卷序列号在同一分区格式化前后会变化，部分 USB 桥接芯片上报方式也可能不同；盘符变化后只在卷标识一致时自动重绑。
 - **超长路径**：`canonicalize` 返回的 `\\?\` 前缀在存储与展示前会被剥掉，标准库读写 API 会自动按需加回；符号链接与目录联接一律跳过并计数。
 - **规模**：后端一次性把完整树序列化返回，几十万文件量级需改为分页或流式返回（未实现）。
+- **版本保留**：版本批次固定保留最近 10 批，暂未做成可配置项。
 - **平台**：首版仅针对 Windows，非 Windows 分支只有可编译的降级实现。

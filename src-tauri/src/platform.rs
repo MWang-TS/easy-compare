@@ -76,9 +76,7 @@ mod win {
         let mut free: u64 = 0;
         let mut total: u64 = 0;
         let mut total_free: u64 = 0;
-        let ok = unsafe {
-            GetDiskFreeSpaceExW(p.as_ptr(), &mut free, &mut total, &mut total_free)
-        };
+        let ok = unsafe { GetDiskFreeSpaceExW(p.as_ptr(), &mut free, &mut total, &mut total_free) };
         if ok == 0 {
             (0, 0)
         } else {
@@ -145,7 +143,7 @@ pub fn volume_root(path: &Path) -> PathBuf {
         }
         let chars: Vec<char> = s.chars().collect();
         if chars.len() >= 3 && chars[1] == ':' && chars[2] == '\\' {
-            return PathBuf::from(format!("{}{}\\" , chars[0], chars[1]));
+            return PathBuf::from(format!("{}{}\\", chars[0], chars[1]));
         }
         if chars.len() == 3 && chars[1] == ':' {
             return PathBuf::from(format!("{}{}\\", chars[0], chars[1]));
@@ -253,7 +251,7 @@ pub fn list_directories(path: &str) -> Result<Vec<DirInfo>, String> {
                 continue;
             }
         }
-        if name.to_ascii_lowercase() == ".easy-compare" {
+        if name.eq_ignore_ascii_case(".easy-compare") {
             continue;
         }
         let child_path = ent.path();
@@ -273,7 +271,11 @@ pub fn list_directories(path: &str) -> Result<Vec<DirInfo>, String> {
             has_children,
         });
     }
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
     Ok(out)
 }
 

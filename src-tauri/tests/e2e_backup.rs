@@ -120,7 +120,13 @@ fn 端到端_增量备份真实写入与旧版本归档() {
     assert_eq!(plan.to_overwrite.len(), 1);
     assert!(plan.to_delete.is_empty(), "默认不得删除目标端文件");
 
-    let res = backup::execute_plan(&plan, true, |_, _, _, _| {}).unwrap();
+    let res = backup::execute_plan(
+        &plan,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _, _| {},
+    )
+    .unwrap();
     assert_eq!(res.failed, 0, "执行不应有失败项：{:?}", res.per_item);
     assert_eq!(res.succeeded, 2);
     assert_eq!(fs::read_to_string(tgt.join("docs/a.txt")).unwrap(), "AAA");
@@ -149,7 +155,11 @@ fn 端到端_增量备份真实写入与旧版本归档() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    assert!((secs - T_NEW).abs() <= 2, "复制后应保持源文件 mtime，实际 {}", secs);
+    assert!(
+        (secs - T_NEW).abs() <= 2,
+        "复制后应保持源文件 mtime，实际 {}",
+        secs
+    );
 
     // 重新比对：a/b/c 全部已同步，d 仍为仅目标有；内部数据目录不参与比对。
     let (_, counts2, _) = scanner::compare(&scan(&src), &scan(&tgt), None, false);
@@ -186,14 +196,17 @@ fn 端到端_越界路径被拒绝且不产生写入() {
         }],
         ..Default::default()
     };
-    let res = backup::execute_plan(&plan, true, |_, _, _, _| {}).unwrap();
+    let res = backup::execute_plan(
+        &plan,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _, _| {},
+    )
+    .unwrap();
     assert_eq!(res.failed, 1);
     assert_eq!(res.succeeded, 0);
     assert!(res.per_item[0].error.contains("非法相对路径"));
-    assert!(
-        !t.0.join("escape.txt").exists(),
-        "不得写到目标根目录之外"
-    );
+    assert!(!t.0.join("escape.txt").exists(), "不得写到目标根目录之外");
 }
 
 #[test]
@@ -222,12 +235,14 @@ fn 端到端_卷标识不匹配时整批拒绝写入() {
         }],
         ..Default::default()
     };
-    let r = backup::execute_plan(&plan, true, |_, _, _, _| {});
-    assert!(r.is_err(), "卷校验失败必须整批拒绝");
-    assert!(
-        !tgt.join("a.txt").exists(),
-        "卷校验失败时不得写入任何文件"
+    let r = backup::execute_plan(
+        &plan,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _, _| {},
     );
+    assert!(r.is_err(), "卷校验失败必须整批拒绝");
+    assert!(!tgt.join("a.txt").exists(), "卷校验失败时不得写入任何文件");
 }
 
 /// P0：只记录本次写入项的旧基线会让「首次同步 + 双端修改」漏判冲突。
@@ -281,10 +296,16 @@ fn 端到端_基线全量重建并识别双端修改() {
         BTreeMap::new(),
     );
     assert!(plan.executable, "预演应可执行：{}", plan.message);
-    let res = backup::execute_plan(&plan, true, |_, _, _, _| {}).unwrap();
+    let res = backup::execute_plan(
+        &plan,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _, _| {},
+    )
+    .unwrap();
     assert_eq!(res.succeeded, 1);
 
-    let b = backup::rebuild_baseline(None, &session, &res, &vol);
+    let b = backup::rebuild_baseline(None, &session, &plan, &res, &vol);
     assert!(
         b.entries.contains_key("same.txt"),
         "本就已同步的文件必须进入基线，否则后续双端修改会漏判冲突"
@@ -304,7 +325,11 @@ fn 端到端_基线全量重建并识别双端修改() {
     backup::save_baseline(&tgt, &fallback, &b).unwrap();
     let other = backup::load_baseline(&tgt, &fallback, &session.id, "FFFF-FFFF|另一块盘");
     assert!(other.baseline.is_none());
-    assert!(other.warning.contains("忽略"), "应提示忽略原因：{}", other.warning);
+    assert!(
+        other.warning.contains("忽略"),
+        "应提示忽略原因：{}",
+        other.warning
+    );
 }
 
 /// 扫描被取消时结果必须标记为不完整，且预演被阻断。
@@ -379,20 +404,29 @@ fn 端到端_单侧目录标记存在性() {
     write(&tgt.join("only-tgt/x.txt"), "X");
 
     let (tree, _, _) = scanner::compare(&scan(&src), &scan(&tgt), None, false);
-    let docs = tree.iter().find(|n| n.name == "docs").expect("docs 目录节点存在");
+    let docs = tree
+        .iter()
+        .find(|n| n.name == "docs")
+        .expect("docs 目录节点存在");
     assert_eq!(docs.kind, "dir");
     assert!(docs.has_l, "源端存在");
     assert!(!docs.has_r, "目标端不存在，应显示 ghost 态");
     assert_eq!(docs.state, "left");
     assert_eq!(docs.rt, "缺失");
 
-    let empty = tree.iter().find(|n| n.name == "empty").expect("空目录节点存在");
+    let empty = tree
+        .iter()
+        .find(|n| n.name == "empty")
+        .expect("空目录节点存在");
     assert_eq!(empty.kind, "dir", "空目录不能退化成文件节点");
     assert!(empty.has_l && !empty.has_r);
     assert_eq!(empty.state, "left");
 
     // 仅目标端的目录：左栏显示缺失，右栏不能说成「全部已同步」。
-    let only_tgt = tree.iter().find(|n| n.name == "only-tgt").expect("only-tgt 目录节点存在");
+    let only_tgt = tree
+        .iter()
+        .find(|n| n.name == "only-tgt")
+        .expect("only-tgt 目录节点存在");
     assert_eq!(only_tgt.kind, "dir");
     assert!(!only_tgt.has_l && only_tgt.has_r);
     assert_eq!(only_tgt.state, "right");

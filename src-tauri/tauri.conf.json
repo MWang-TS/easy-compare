@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Easy Compare",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "identifier": "com.easycompare.desktop",
   "build": {
     "frontendDist": "../src"
@@ -29,6 +29,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis", "msi"],
+    "useLocalToolsDir": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -37,6 +38,8 @@
     ],
     "shortDescription": "目录差异比对与增量备份",
     "longDescription": "Easy Compare 用于比对任意两个目录的文件差异，并以单向增量方式安全备份到目标目录（例如移动硬盘）。默认不删除目标端文件，覆盖前保留旧版本。",
+    "publisher": "Gawain",
+    "license": "GPL-3.0-only",
     "category": "Utility",
     "copyright": "Copyright © 2026"
   }

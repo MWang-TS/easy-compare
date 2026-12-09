@@ -54,10 +54,11 @@
       targetPath: document.getElementById('tgtPath').value || 'E:\\Backup\\工作文档\\',
       tree: tree(), counts: counts(), comparedAt: Math.floor(Date.now()/1000), hasBaseline:false,
       volumeOk:true, volumeMessage:'卷标识与路径校验通过', compareRule:'quick',
-      warnings:['演示数据，未连接本地文件系统'], scannedFiles:10, skippedLinks:0, aborted:false
+      warnings:['演示数据，未连接本地文件系统'], scanErrors:[], scannedFiles:10, skippedLinks:0, aborted:false, scanIncomplete:false,
+      targetFreeBytes: 710*1073741824
     });
     switch (cmd) {
-      case 'app_info': return P({ product:'Easy Compare', version:'0.0.1 (演示)', dataDir:'-', platform:'windows' });
+      case 'app_info': return P({ product:'Easy Compare', version:'0.1.0', dataDir:'-', platform:'windows' });
       case 'list_drives': return P(DEMO_DRIVES);
       case 'browse_dirs': {
         const names = a.path && a.path.indexOf('E:') === 0
@@ -78,6 +79,7 @@
       case 'rebind_target': return P({ ok:true, message:'演示模式：已模拟重绑', session:{ id:'demo', name:'演示会话', sourcePath:'D:\\工作文档\\', targetPath:a.newTarget, targetVolume:'5E7F-1A2B|MyPassport', compareRule:'quick', filters:{}, lastBackupAt:null, createdAt:0, updatedAt:0 }, targetVolume:'5E7F-1A2B|MyPassport' });
       case 'compare': return new Promise(r => setTimeout(() => r(cmp()), 420));
       case 'cancel_scan': return P(null);
+      case 'cancel_backup': return P(null);
       case 'verify_hashes': return new Promise(r => setTimeout(() => r(cmp()), 350));
       case 'create_plan': {
         // 与 Rust 侧一致：前端传相对路径，按小写归一化后匹配。
@@ -97,7 +99,7 @@
       }
       case 'execute_backup': return new Promise(r => setTimeout(() => r({
         planId:a.planId, perItem:[], succeeded:(a.planId?3:0), failed:0, skipped:0,
-        finishedAt:Math.floor(Date.now()/1000), baselineUpdated:true, abortedReason:'' }), 500));
+        finishedAt:Math.floor(Date.now()/1000), baselineUpdated:true, abortedReason:'', reportPath:'' }), 500));
       case 'refresh_after_backup': return P(cmp());
       case 'export_report': return P('演示模式：未生成文件');
       default: return P(null);
@@ -116,9 +118,11 @@
   let DATA = [], expanded = new Set(), selected = new Set(), resolutions = {};
   let onlyDiff = true, stateFilter = 'all', keyword = '';
   let mirror = false, keepOld = true, session = null, compareResult = null, currentPlan = null;
+  let lastWarnings = [], lastScanErrors = [];
   // 排除规则：结构与会话内的 Filters 一致（camelCase）
   let filters = { excludeExt: [], excludePatterns: [], excludeDirs: [] };
   let busy = false;
+  let backupRunning = false;
 
   const $ = id => document.getElementById(id);
   const AMP = String.fromCharCode(38);
@@ -397,18 +401,22 @@
   }
 
   function updateSummary(total){
+    const free = compareResult && compareResult.targetFreeBytes ? fmt(compareResult.targetFreeBytes) : '以预演为准';
     $('statusbar').innerHTML=`
       <span class="c-ok"><b>已同步 ${total.ok}</b></span>
       <span class="c-diff"><b>需更新 ${total.diff}</b></span>
       <span class="c-left"><b>仅源有 ${total.left}</b></span>
       <span class="c-right"><b>仅目标有 ${total.right}</b></span>
       <span class="c-conflict"><b>冲突 ${total.conflict}</b></span>
-      <span class="push">已选 <b>${total.selOn}</b> 项 · 预计写入 <b>${fmt(total.bytes)}</b> · <span id="freeHint">目标盘容量以预演为准</span></span>`;
+      <span style="color:var(--faint)"><b>未比对 ${total.unknown}</b></span>
+      <span class="push">已选 <b>${total.selOn}</b> 项 · 预计写入 <b>${fmt(total.bytes)}</b> · 目标盘可用 <b>${free}</b></span>`;
     $('srcCount').textContent=total.lft+' 项';
     $('tgtCount').textContent=total.rgt+' 项';
-    const blocked=total.conflict>0&&Object.keys(resolutions).length<total.conflict;
-    $('backupBtn').disabled=busy||total.selOn===0;
-    $('blockHint').textContent=blocked?`存在 ${total.conflict} 项冲突，需在预演清单中逐项处置`:'';
+    const unresolved=conflictNodes().filter(n=>!resolutions[n.id]).length;
+    // 只有空目录可备份时也允许点「一键备份」，否则用户会以为没有可写内容。
+    const emptyDirs=flatten(DATA).filter(n=>n.kind==='dir'&&n.state==='left'&&(!n.children||!n.children.length)).length;
+    $('backupBtn').disabled=busy||(total.selOn===0&&emptyDirs===0);
+    $('blockHint').textContent=unresolved>0?`存在 ${unresolved} 项冲突，需在预演清单中逐项处置`:'';
     $('srcBadge').textContent=session?session.sourcePath:'—';
     $('tgtBadge').textContent=session?session.targetPath:'—';
     $('srcBadge').title=session?session.sourcePath:'';
@@ -439,10 +447,13 @@
     // 「未加载基线 / 未做冲突检测」属于首次比对的正常状态，不占版面提示。
     const noisy=/未做冲突检测|未加载基线/;
     if(res.warnings) warns.push(...res.warnings.filter(w=>!noisy.test(String(w))));
-    if(res.aborted) warns.push('本次比对不完整（扫描被取消或中断），不能执行备份，请重新比对');
     if(!res.volumeOk) warns.push(res.volumeMessage||'目标卷校验未通过，已禁止写入');
-    if(warns.length){
-      $('warnText').textContent=warns.join('；');
+    const uniqWarns=[...new Set(warns)];
+    lastWarnings=uniqWarns;
+    lastScanErrors=res.scanErrors||[];
+    if(uniqWarns.length){
+      $('warnText').textContent=uniqWarns.join('；');
+      $('warnText').title='点击查看完整提示';
       $('warnbar').classList.add('show');
       $('rebindBtn').style.display=!res.volumeOk&&IS_TAURI?'':'none';
     } else { $('warnbar').classList.remove('show'); }
@@ -450,7 +461,11 @@
 
   // ---------- 弹窗 ----------
   function openModal(title,body,foot){ $('modalTitle').textContent=title; $('modalBody').innerHTML=body; $('modalFoot').innerHTML=foot; $('overlay').classList.add('show'); }
-  function closeModal(){ $('overlay').classList.remove('show'); }
+  function closeModal(){
+    // 备份进行中禁止误关进度弹窗：任务仍在跑，关掉会造成“已结束”的错觉。
+    if(backupRunning){ toast('备份进行中：请等待完成，或点击「取消备份」'); return; }
+    $('overlay').classList.remove('show');
+  }
 
   // ---------- 目录选择器 ----------
   let dpTarget='srcPath', dpPath='', dpResolve=null;
@@ -530,7 +545,11 @@
     busy=v; $('scanbar').classList.toggle('show',v);
     if(text) $('scanText').textContent=text;
     $('bindBtn').disabled=v;
-    $('backupBtn').disabled=v||flatten(DATA).filter(n=>n.kind==='file'&&selected.has(n.id)).length===0;
+    // 扫描/写入期间禁止再发起预演、重比或哈希校验，避免叠加任务。
+    ['dryBtn','refreshBtn','hashSel'].forEach(id=>{ const el=$(id); if(el) el.disabled=v; });
+    const canBackup=flatten(DATA).some(n=>n.kind==='file'&&selected.has(n.id))
+      || flatten(DATA).some(n=>n.kind==='dir'&&n.state==='left'&&(!n.children||!n.children.length));
+    $('backupBtn').disabled=v||!canBackup;
   }
 
   async function bindAndCompare(){
@@ -571,7 +590,7 @@
   }
 
   function planBody(p,showOpts){
-    const list=arr=>(arr&&arr.length)?arr.map(i=>`<div><i style="color:var(--primary)">${i.action==='add'?'新增':i.action==='delete'?'移除':'覆盖'}</i><span class="mono">${esc(i.rel)}</span><span style="margin-left:auto;color:var(--faint)">${fmt(i.size)}</span></div>`).join(''):'<div style="color:var(--faint)">无</div>';
+    const list=arr=>(arr&&arr.length)?arr.map(i=>`<div><i style="color:var(--primary)">${i.action==='add'?'新增':i.action==='delete'?'移除':i.action==='mkdir'?'新建目录':'覆盖'}</i><span class="mono">${esc(i.rel)}</span><span style="margin-left:auto;color:var(--faint)">${fmt(i.size)}</span></div>`).join(''):'<div style="color:var(--faint)">无</div>';
     const conflicts=conflictNodes();
     const conflictBox=conflicts.length?`<div class="conflict-box"><h4>⚠ 冲突条目需逐项处置（未处置时执行按钮不可用）</h4>
       ${conflicts.map(n=>`<div class="crow"><span class="nm mono" title="${esc(n.rel)}">${esc(n.rel)}</span>
@@ -665,9 +684,19 @@
 
   async function execute(p){
     const total=(p.toAdd||[]).length+(p.toOverwrite||[]).length+(p.toDelete||[]).length;
+    backupRunning=true;
     openModal('正在备份',`<div class="prog-text"><span>正在写入目标目录…</span><span id="pTxt">0 / ${total}</span></div>
+      <div class="mono" id="pCur" style="font-size:11px;color:var(--faint);margin:2px 0 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
       <div class="progress"><i id="pBar"></i></div><div class="plist" id="pLog"></div>`,
-      `<span class="hint">单项失败不中断整批；关闭窗口不会取消已开始的写入</span>`);
+      `<span class="hint">单项失败不中断整批；取消会在当前项完成后生效</span><button class="btn danger" id="pCancel">取消备份</button>`);
+    let cancelRequested=false;
+    if($('pCancel')) $('pCancel').onclick=async()=>{
+      if(cancelRequested) return;
+      cancelRequested=true;
+      $('pCancel').disabled=true;
+      $('pCancel').textContent='正在取消…';
+      try{ await invoke('cancel_backup',{}); }catch(e){}
+    };
     let done=0;
     const push=(rel,tag)=>{
       const log=$('pLog'); if(!log) return;
@@ -677,12 +706,22 @@
       if(txt) txt.textContent=done+' / '+total;
     };
     let unsub=function(){};
-    try{ unsub=await listen('backup-progress',e=>{ const d=e.payload||{}; if(d.status==='done') push(d.rel||'','完成'); }); }catch(e){}
+    try{ unsub=await listen('backup-progress',e=>{
+      const d=e.payload||{};
+      const cur=$('pCur'); if(cur&&d.rel) cur.textContent=d.rel;
+      if(d.status==='done') push(d.rel||'','完成');
+      else if(d.status==='canceled') push(d.rel||'','已取消');
+      else if(d.status==='aborted') push(d.rel||'','已中止');
+    }); }catch(e){}
     try{
       const res=await invoke('execute_backup',{planId:p.id,confirmed:true});
       unsub();
-      // 演示模式下没有事件，用结果补齐进度
-      if(done<total) for(let i=done;i<total;i++) push('','完成');
+      // 演示模式或事件被节流时用结果补齐进度；中止/取消时不得把未处理项标成完成。
+      const interrupted=!!(res&&(((res.succeeded||0)+(res.failed||0))<total));
+      if(!interrupted && done<total) for(let i=done;i<total;i++) push('','完成');
+      if(interrupted){
+        const txt=$('pTxt'); if(txt) txt.textContent=done+' / '+total+'（已中止）';
+      }
       const failed=(res&&res.failed)||0, ok=(res&&res.succeeded)||0;
       let after=null;
       try{ after=await invoke('refresh_after_backup',{sessionId:session?session.id:'demo'}); }catch(e){}
@@ -690,11 +729,13 @@
       if(session&&res&&res.succeeded>0) session.lastBackupAt=res.finishedAt;
       render();
       const abort=res&&res.abortedReason?`<p style="color:var(--diff);font-size:11.5px">${esc(res.abortedReason)}</p>`:'';
+      const report=res&&res.reportPath?`<p style="font-size:11px;color:var(--faint);word-break:break-all;margin-top:6px">执行报告：${esc(res.reportPath)}</p>`:'';
       const failedItems=(res&&res.perItem?res.perItem:[]).filter(i=>i.outcome==='failed');
       const failedBox=failedItems.length?`<div class="plist" style="max-height:150px;overflow:auto">${failedItems.slice(0,30).map(i=>`<div><i style="color:var(--diff)">失败</i><span class="mono">${esc(i.rel)}</span><span style="margin-left:auto;color:var(--faint);max-width:45%;overflow:hidden;text-overflow:ellipsis">${esc(i.error||'')}</span></div>`).join('')}${failedItems.length>30?`<div style="color:var(--faint)">… 另有 ${failedItems.length-30} 项</div>`:''}</div>`:'';
-      openModal('备份完成',`<div class="result-ok"><div class="big">✓</div>
+      backupRunning=false;
+      openModal(interrupted?'备份已中止':'备份完成',`<div class="result-ok"><div class="big">${interrupted?'!':'✓'}</div>
         <p>成功写入 ${ok} 项，跳过 ${(res&&res.skipped)||0} 项，失败 ${failed} 项。</p>
-        <p style="font-size:11.5px;margin-top:10px">客户端已自动重新比对，并把成功项写入基线${res&&res.baselineUpdated?'（基线已更新）':''}。</p>${abort}${failedBox}</div>`,
+        <p style="font-size:11.5px;margin-top:10px">客户端已自动重新比对，并把成功项写入基线${res&&res.baselineUpdated?'（基线已更新）':''}。</p>${report}${abort}${failedBox}</div>`,
         `${failedItems.length?'<button class="btn" id="mRetry">重试失败项</button>':''}<button class="btn" id="mReport">导出报告</button><button class="btn go" id="mDone">完成</button>`);
       $('mDone').onclick=closeModal;
       if($('mRetry')) $('mRetry').onclick=()=>{
@@ -709,6 +750,7 @@
       selected.clear(); mirror=false; resolutions={}; render();
     }catch(e){
       unsub();
+      backupRunning=false;
       openModal('备份中断',`<p style="color:var(--diff);font-size:12.5px;line-height:1.8">${esc(String(e))}</p>
         <p style="color:var(--muted);font-size:11.5px">已完成的写入不会回滚；请检查目标盘连接状态，然后重新比对确认实际结果。</p>`,
         `<button class="btn go" id="mDone2">知道了</button>`);
@@ -819,16 +861,25 @@
     catch(e){ toast('校验失败：'+String(e)); } finally{ setBusy(false); }
   });
   $('stateFilter').onchange=e=>{ stateFilter=e.target.value; render(); };
-  $('searchInput').oninput=e=>{ keyword=e.target.value.trim(); render(); };
+  // 搜索去抖：1.6 万行时每敲一个字都全量重算会卡顿，120ms 后再重绘。
+  let searchTimer=0;
+  $('searchInput').oninput=e=>{
+    const v=e.target.value.trim();
+    clearTimeout(searchTimer);
+    searchTimer=setTimeout(()=>{ keyword=v; render(); },120);
+  };
   $('ruleSel').onchange=()=>{ if(session&&compareResult){ toast('比对依据已切换，点击「绑定并比对」重新扫描'); } };
   $('srcBrowse').onclick=()=>openDirPicker('srcPath');
   $('tgtBrowse').onclick=()=>openDirPicker('tgtPath');
   $('bindBtn').onclick=bindAndCompare;
   $('sessionBtn').onclick=showSessions;
+  chip('refreshBtn',()=>{ if(busy) return; if(!session){ toast('请先绑定目录'); return; } doCompare(session.id); });
   $('themeBtn').onclick=()=>{
     const dark=document.documentElement.getAttribute('data-theme')==='dark';
-    document.documentElement.setAttribute('data-theme',dark?'light':'dark');
+    const next=dark?'light':'dark';
+    document.documentElement.setAttribute('data-theme',next);
     $('themeBtn').title=dark?'切换深色 / 浅色（当前浅色）':'切换深色 / 浅色（当前深色）';
+    try{ localStorage.setItem('ec-theme',next); }catch(e){}
   };
   $('dryBtn').onclick=showDryRun;
   $('legendBtn').onclick=()=>{
@@ -851,6 +902,18 @@
       }
     }catch(e){ toast('重绑失败：'+String(e)); }
   };
+  $('warnbar').onclick=e=>{
+    if(e.target.closest('button')) return;
+    if(!lastWarnings.length&&!lastScanErrors.length) return;
+    const warnHtml=lastWarnings.length
+      ? `<h4 style="margin:0 0 4px;font-size:12px">提示</h4><div class="plist" style="max-height:240px">${lastWarnings.map(w=>`<div style="display:block;white-space:normal;word-break:break-all">${esc(w)}</div>`).join('')}</div>`
+      : '';
+    const errHtml=lastScanErrors.length
+      ? `<h4 style="margin:14px 0 4px;font-size:12px">读取错误（仅列前 ${lastScanErrors.length} 条）</h4><div class="plist" style="max-height:240px">${lastScanErrors.map(x=>`<div style="display:block;white-space:normal;word-break:break-all">${esc(x)}</div>`).join('')}</div>`
+      : '';
+    openModal('比对提示与读取错误',warnHtml+errHtml,'<button class="btn go" id="mWarnOk">知道了</button>');
+    $('mWarnOk').onclick=closeModal;
+  };
   $('modalClose').onclick=closeModal;
   $('modalClose').onkeydown=e=>{ if(e.key==='Enter'||e.key===' ') closeModal(); };
   $('overlay').onclick=e=>{ if(e.target.id==='overlay') closeModal(); };
@@ -872,7 +935,11 @@
     const on=(id,fn)=>{ const b=$(id); if(b) b.onclick=()=>{ Promise.resolve().then(()=>fn(w)).catch(()=>{}); }; };
     on('winMin', x=>x.minimize());
     on('winMax', x=>x.toggleMaximize());
-    on('winClose', x=>x.close());
+    // 任务进行中关闭窗口会直接中断写入，先给一次明确确认。
+    on('winClose', x=>{
+      if((busy||backupRunning) && !confirm('正在比对或备份，关闭窗口会中断任务（已写入项不会回滚）。确定关闭？')) return;
+      x.close();
+    });
     const syncMax=async()=>{
       try{
         const max=await w.isMaximized();
@@ -887,7 +954,26 @@
   }
 
   // ---------- 启动 ----------
+  /** 版本号以 Rust 侧 CARGO_PKG_VERSION 为准，避免界面与安装包不一致。 */
+  async function syncAppInfo(){
+    try{
+      const info=await invoke('app_info',{});
+      const v=String((info&&info.version)||'').trim();
+      const el=$('verPill');
+      if(el&&v){ el.textContent='v'+v; el.title='Easy Compare v'+v; }
+    }catch(e){}
+  }
+
   async function init(){
+    // 主题偏好跨启动保留；读不到（如 file:// 演示）就静默用默认值。
+    try{
+      const saved=localStorage.getItem('ec-theme');
+      if(saved==='dark'||saved==='light'){
+        document.documentElement.setAttribute('data-theme',saved);
+        $('themeBtn').title=saved==='dark'?'切换深色 / 浅色（当前深色）':'切换深色 / 浅色（当前浅色）';
+      }
+    }catch(e){}
+    await syncAppInfo();
     bindWindowControls();
     if(IS_TAURI){
       $('modePill').textContent='未绑定目录';

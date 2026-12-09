@@ -33,6 +33,7 @@ pub fn run() {
             commands::rebind_target,
             commands::compare,
             commands::cancel_scan,
+            commands::cancel_backup,
             commands::verify_hashes,
             commands::create_plan,
             commands::execute_backup,

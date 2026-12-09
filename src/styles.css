@@ -92,6 +92,7 @@ body{margin:0;background:var(--bg);color:var(--text);
 .toolbar{display:flex;align-items:center;gap:7px;padding:8px 14px;border-bottom:1px solid var(--border);background:var(--panel2);flex-wrap:wrap;flex:none}
 .chip{border:1px solid var(--border2);background:var(--panel);border-radius:5px;padding:5px 10px;font-size:11.5px;color:var(--muted);cursor:pointer;user-select:none;white-space:nowrap;font-family:inherit}
 .chip:hover{border-color:var(--primary);color:var(--primary)}
+.chip:disabled{opacity:.45;cursor:not-allowed}
 .chip.on{background:var(--primary-soft);border-color:var(--primary);color:var(--primary);font-weight:600}
 /* 图标型工具按钮 */
 .chip.icon{padding:0;width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;position:relative}
@@ -116,6 +117,7 @@ select.chip{padding:5px 8px;outline:none;color:var(--text)}
 /* 警告条 */
 .warnbar{display:none;padding:8px 14px;background:var(--warn-bg);color:var(--warn);font-size:11.5px;border-bottom:1px solid var(--border);flex:none}
 .warnbar.show{display:flex;align-items:center;gap:8px}
+.warnbar.show #warnText{cursor:pointer;text-decoration:underline dotted;text-underline-offset:2px}
 .warnbar b{font-weight:600}
 .warnbar .push{margin-left:auto}
 

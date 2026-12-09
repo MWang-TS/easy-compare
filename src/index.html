@@ -15,6 +15,7 @@
   <symbol id="i-expand" viewBox="0 0 16 16"><path d="M4 4.6 8 8.4l4-3.8"/><path d="M4 9.4 8 13.2l4-3.8"/></symbol>
   <symbol id="i-collapse" viewBox="0 0 16 16"><path d="M4 11.4 8 7.6l4 3.8"/><path d="M4 6.6 8 2.8l4 3.8"/></symbol>
   <symbol id="i-hash" viewBox="0 0 16 16"><path d="M5.6 2.4 4.3 13.6M11.7 2.4 10.4 13.6M2.4 6.1h11.2M2 10.1h11.2"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.7"/><path d="M13.4 2.6v3.2h-3.2"/></symbol>
   <symbol id="i-select" viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" rx="2.6"/><path d="M4.9 8.2 7.1 10.4l4.1-4.6"/></symbol>
   <symbol id="i-clear" viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" rx="2.6"/><path d="M5.7 5.7l4.6 4.6M10.3 5.7l-4.6 4.6"/></symbol>
   <symbol id="i-preview" viewBox="0 0 16 16"><rect x="3" y="2.6" width="10" height="11.4" rx="2"/><path d="M6 1.9h4v2.2H6z"/><path d="M5.7 7.2h4.6M5.7 10h3.2"/></symbol>
@@ -42,6 +43,7 @@
     <span class="tt" data-tauri-drag-region>Easy Compare</span>
     <span class="tsub" data-tauri-drag-region>轻量化文件备份同步工具</span>
     <div class="right">
+      <span class="pill" id="verPill" title="应用版本">v0.1.0</span>
       <span class="pill" id="modePill">演示数据</span>
       <span class="pill" id="lastBackupPill" style="display:none"></span>
       <button class="ibtn" id="sessionBtn" title="会话管理" aria-label="会话管理"><svg class="ic"><use href="#i-list"/></svg></button>
@@ -73,6 +75,7 @@
     </select>
     <button class="chip icon on" id="onlyDiff" role="switch" aria-checked="true" title="只看差异（隐藏已同步项）" aria-label="只看差异"><svg class="ic"><use href="#i-eye"/></svg></button>
     <button class="chip icon" id="filterBtn" title="过滤规则（未启用）" aria-label="过滤规则"><svg class="ic"><use href="#i-filter"/></svg><span class="nbadge" id="filterCount"></span></button>
+    <button class="chip icon" id="refreshBtn" title="重新比对（不重新绑定目录）" aria-label="重新比对"><svg class="ic"><use href="#i-refresh"/></svg></button>
     <span class="foldgroup" role="group" aria-label="目录折叠">
       <button class="chip icon" id="expandAll" title="展开全部文件夹" aria-label="展开全部"><svg class="ic"><use href="#i-expand"/></svg></button>
       <button class="chip icon" id="collapseAll" title="收起全部文件夹（只保留顶层）" aria-label="收起全部"><svg class="ic"><use href="#i-collapse"/></svg></button>
@@ -106,7 +109,7 @@
     <div><b>目标文件夹</b><span class="badge mono" id="tgtBadge">—</span><span class="cnt" id="tgtCount">— 项</span></div>
   </div>
 
-  <div class="tree" id="tree"></div>
+  <div class="tree" id="tree" role="tree" aria-label="目录差异列表"></div>
 
   <div class="statusbar" id="statusbar"></div>
 

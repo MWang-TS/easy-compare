@@ -23,6 +23,8 @@ pub struct ScanSide {
     pub dirs: BTreeSet<String>,
     pub errors: BTreeMap<String, String>,
     pub skipped_links: usize,
+    /// 有目录或条目无法读取，结果可能缺少内容（不一定是取消）。
+    pub incomplete: bool,
     /// 扫描因取消请求或安全上限而提前结束，结果不完整。
     pub aborted: bool,
 }
@@ -80,10 +82,8 @@ where
         }
         depth_guard += 1;
         if depth_guard > 200_000 {
-            side.errors.insert(
-                "*".into(),
-                "扫描条目数超过安全上限，已提前终止".into(),
-            );
+            side.errors
+                .insert("*".into(), "扫描条目数超过安全上限，已提前终止".into());
             side.aborted = true;
             break;
         }
@@ -100,6 +100,10 @@ where
                     prefix.to_ascii_lowercase()
                 };
                 side.errors.insert(k, format!("目录不可读：{}", e));
+                // 目录读不到时，该子树在另一侧的文件会被误判为「仅目标有」。
+                // 镜像模式会据此删除目标端文件，因此只标记结果不完整；
+                // 是否阻断执行由预演阶段按「是否开启镜像」决定。
+                side.incomplete = true;
                 continue;
             }
         };
@@ -119,6 +123,8 @@ where
                 Ok(m) => m,
                 Err(e) => {
                     side.errors.insert(key.clone(), format!("读取失败：{}", e));
+                    // 无法判断类型就无法确定是否漏扫整棵子树，按不完整处理。
+                    side.incomplete = true;
                     continue;
                 }
             };
@@ -151,9 +157,9 @@ where
                             }
                         }
                     }
-                    progress(side.files.len() + 1, &rel);
-                    side.display.insert(key.clone(), rel);
+                    side.display.insert(key.clone(), rel.clone());
                     side.files.insert(key, m);
+                    progress(side.files.len(), &rel);
                 }
                 Err(e) => {
                     side.errors.insert(key, format!("读取失败：{}", e));
@@ -219,6 +225,8 @@ pub fn compare(
 
     let mut flats: Vec<Flat> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut case_clashes = 0usize;
+    let mut case_clash_examples: Vec<String> = Vec::new();
 
     for key in keys {
         let l = side_l.files.get(&key);
@@ -294,7 +302,11 @@ pub fn compare(
             _ => false,
         };
         let state = if case_clash && state != EntryState::Unknown {
-            warnings.push(format!("同名大小写冲突，已阻断自动覆盖：{}", rel));
+            // 同类型告警可能成百上千条，汇总成一条，避免把警告栏刷屏。
+            case_clashes += 1;
+            if case_clash_examples.len() < 3 {
+                case_clash_examples.push(rel.clone());
+            }
             err = "源与目标文件名大小写不一致".into();
             EntryState::Conflict
         } else {
@@ -303,18 +315,16 @@ pub fn compare(
 
         let nw = match state {
             EntryState::Diff | EntryState::Conflict => match (l, r) {
-                (Some(a), Some(b)) => {
-                    if a.mtime > b.mtime {
-                        "source"
-                    } else if b.mtime > a.mtime {
-                        "target"
-                    } else if a.size >= b.size {
-                        "source"
-                    } else {
-                        "target"
-                    }
-                    .to_string()
+                (Some(a), Some(b)) => if a.mtime > b.mtime {
+                    "source"
+                } else if b.mtime > a.mtime {
+                    "target"
+                } else if a.size >= b.size {
+                    "source"
+                } else {
+                    "target"
                 }
+                .to_string(),
                 _ => String::new(),
             },
             _ => String::new(),
@@ -335,6 +345,13 @@ pub fn compare(
 
     // 无基线时只按方向规则降级处理，不再向界面推送提示（首次比对必然无基线，
     // 每次都弹告警行会占用版面并淹没真正需要注意的异常）。
+    if case_clashes > 0 {
+        warnings.push(format!(
+            "发现 {} 处同名大小写冲突，已阻断自动覆盖（如 {}）",
+            case_clashes,
+            case_clash_examples.join("、")
+        ));
+    }
     let (tree, counts) = build_tree(flats);
     (tree, counts, warnings)
 }
@@ -387,7 +404,11 @@ fn build_tree(flats: Vec<Flat>) -> (Vec<TreeNode>, StateCounts) {
                 dir_r.insert(f.key.clone());
             }
         }
-        if f.state != EntryState::Unknown || !f.err.is_empty() || f.left.is_some() || f.right.is_some() {
+        if f.state != EntryState::Unknown
+            || !f.err.is_empty()
+            || f.left.is_some()
+            || f.right.is_some()
+        {
             match f.state {
                 EntryState::Ok => counts.ok += 1,
                 EntryState::Diff => counts.diff += 1,
@@ -411,8 +432,14 @@ fn build_tree(flats: Vec<Flat>) -> (Vec<TreeNode>, StateCounts) {
                 } else {
                     f.state.as_str().into()
                 },
-                l: f.left.as_ref().map(|m| fmt_size(m.size)).unwrap_or_default(),
-                r: f.right.as_ref().map(|m| fmt_size(m.size)).unwrap_or_default(),
+                l: f.left
+                    .as_ref()
+                    .map(|m| fmt_size(m.size))
+                    .unwrap_or_default(),
+                r: f.right
+                    .as_ref()
+                    .map(|m| fmt_size(m.size))
+                    .unwrap_or_default(),
                 lb: f.left.as_ref().map(|m| m.size).unwrap_or(0),
                 rb: f.right.as_ref().map(|m| m.size).unwrap_or(0),
                 lt,
@@ -467,10 +494,10 @@ fn build_tree(flats: Vec<Flat>) -> (Vec<TreeNode>, StateCounts) {
     }
 
     // 自顶向下汇总目录状态与计数标签。
-    fn finalize(n: &mut TreeNode, counts: &mut StateCounts) {
+    fn finalize(n: &mut TreeNode) {
         if n.kind == "dir" {
             for c in &mut n.children {
-                finalize(c, counts);
+                finalize(c);
             }
             n.children.sort_by(|a, b| {
                 let ka = (a.kind != "dir", a.name.to_ascii_lowercase());
@@ -518,7 +545,7 @@ fn build_tree(flats: Vec<Flat>) -> (Vec<TreeNode>, StateCounts) {
         .into_iter()
         .filter(|(k, _)| !k.contains('/'))
         .map(|(_, mut n)| {
-            finalize(&mut n, &mut counts);
+            finalize(&mut n);
             n
         })
         .collect();
@@ -540,7 +567,11 @@ fn side_labels(
         return (String::new(), String::new(), String::new(), String::new());
     }
     if st == EntryState::Unknown {
-        let e = if err.is_empty() { "未比对" } else { "读取异常" };
+        let e = if err.is_empty() {
+            "未比对"
+        } else {
+            "读取异常"
+        };
         return (String::new(), String::new(), e.into(), e.into());
     }
     match st {
@@ -550,12 +581,7 @@ fn side_labels(
             "已同步".into(),
             "已同步".into(),
         ),
-        EntryState::Left => (
-            String::new(),
-            String::new(),
-            "待新增".into(),
-            "缺失".into(),
-        ),
+        EntryState::Left => (String::new(), String::new(), "待新增".into(), "缺失".into()),
         EntryState::Right => (
             String::new(),
             String::new(),
@@ -589,35 +615,17 @@ fn side_labels(
     }
 }
 
-/// 供前端做「全选差异」：返回可参与写入的文件相对路径（原始大小写）。
-pub fn selectable_paths(tree: &[TreeNode]) -> Vec<String> {
-    fn walk(n: &[TreeNode], out: &mut Vec<String>) {
+/// 从树中取全部节点（含目录，先序），用于预演计划与空目录建目录。
+pub fn flatten_nodes(tree: &[TreeNode]) -> Vec<TreeNode> {
+    fn walk(n: &[TreeNode], out: &mut Vec<TreeNode>) {
         for x in n {
-            if x.kind == "file" && (x.state == "left" || x.state == "diff") {
-                out.push(x.rel.clone());
-            }
+            out.push(x.clone());
             walk(&x.children, out);
         }
     }
     let mut out = Vec::new();
     walk(tree, &mut out);
     out
-}
-
-pub fn find_node<'a>(tree: &'a [TreeNode], key: &str) -> Option<&'a TreeNode> {
-    let k = key.to_ascii_lowercase();
-    fn walk<'a>(n: &'a [TreeNode], k: &str) -> Option<&'a TreeNode> {
-        for x in n {
-            if x.id == k {
-                return Some(x);
-            }
-            if let Some(f) = walk(&x.children, k) {
-                return Some(f);
-            }
-        }
-        None
-    }
-    walk(tree, &k)
 }
 
 /// 从树中取全部文件节点（扁平），用于计划生成。
@@ -656,7 +664,7 @@ pub fn count_states(tree: &[TreeNode]) -> StateCounts {
 pub fn verify_selected(
     root_l: &Path,
     root_r: &Path,
-    tree: &mut Vec<TreeNode>,
+    tree: &mut [TreeNode],
     selected: &[String],
 ) -> Result<usize, String> {
     let wanted: BTreeSet<String> = selected.iter().map(|s| s.to_ascii_lowercase()).collect();

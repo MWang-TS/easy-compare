@@ -48,8 +48,19 @@ if (!fs.existsSync(OUT)) fs.mkdirSync(OUT, { recursive: true });
   ok('演示数据渲染行数', rows === 5 || rows === 7, 'rows=' + rows);
   const mode = await page.locator('#modePill').textContent();
   ok('自动进入演示模式', mode.includes('演示'), mode);
+  const ver = await page.locator('#verPill').textContent();
+  ok('界面显示版本号 0.1.0', /v?0\.1\.0/.test(ver), ver);
   const badge = await page.locator('#statusbar').textContent();
   ok('六态统计条', /已同步 5/.test(badge) && /冲突 1/.test(badge), badge.trim().replace(/\s+/g, ' ').slice(0, 130));
+  ok('状态栏显示未比对计数', /未比对 0/.test(badge), badge.trim().replace(/\s+/g, ' ').slice(0, 130));
+  ok('状态栏显示目标盘可用空间', /目标盘可用 710\.0 GB/.test(badge), badge.trim().replace(/\s+/g, ' ').slice(0, 160));
+  ok('提供重新比对按钮', (await page.locator('#refreshBtn').count()) === 1);
+
+  // 1.1 警告详情弹窗（演示数据会带一条提示）
+  await page.locator('#warnText').click();
+  const warnTitle = await page.locator('#modalTitle').textContent();
+  ok('警告详情可展开', warnTitle.includes('比对提示'), warnTitle);
+  await page.locator('#mWarnOk').click();
 
   // 2. 展开全部 + 只看差异
   await page.locator('#onlyDiff').click();

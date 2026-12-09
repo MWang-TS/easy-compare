@@ -22,6 +22,8 @@ pub struct AppState {
     pub last_result: Option<BackupResult>,
     pub scan_cancel: Arc<AtomicBool>,
     pub scanning: bool,
+    /// 备份取消标志：写入长任务在每项之间检查，已完成的写入不回滚。
+    pub backup_cancel: Arc<AtomicBool>,
 }
 
 pub type SharedState = Mutex<AppState>;
@@ -92,7 +94,10 @@ fn persist_sessions(app: &tauri::AppHandle, state: &SharedState) -> Result<(), S
     let path = sessions_file(app)?;
     let (list, active): (Vec<Session>, Option<String>) = {
         let g = state.lock().map_err(|e| e.to_string())?;
-        (g.sessions.values().cloned().collect(), g.active_session.clone())
+        (
+            g.sessions.values().cloned().collect(),
+            g.active_session.clone(),
+        )
     };
     let text = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
     let tmp = path.with_extension(format!("tmp-{}", short_id()));
@@ -203,6 +208,10 @@ pub fn validate_and_bind(
         r.message = "源目录不存在".into();
         return Ok(r);
     }
+    if !r.source_readable {
+        r.message = "源目录不可读，请检查访问权限或以管理员身份重试".into();
+        return Ok(r);
+    }
     if !r.target_exists {
         r.message = "目标目录不存在".into();
         return Ok(r);
@@ -235,7 +244,9 @@ pub fn validate_and_bind(
     }
 
     let now = now_secs();
-    let id = session_id.filter(|s| !s.is_empty()).unwrap_or_else(short_id);
+    let id = session_id
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(short_id);
     let old = {
         let g = state.lock().map_err(|e| e.to_string())?;
         g.sessions.get(&id).cloned()
@@ -412,11 +423,38 @@ pub async fn compare(
             scanner::compare(&left, &right, bl.baseline.as_ref(), use_hash);
 
         let aborted = left.aborted || right.aborted;
+        let scan_incomplete = left.incomplete || right.incomplete;
         if aborted {
             warnings.push(
-                "本次扫描被取消或因异常提前结束，比对结果不完整，禁止执行备份；请重新比对"
+                "本次扫描被取消或超过安全上限，比对结果不完整，禁止执行备份；请重新比对".into(),
+            );
+        }
+        if scan_incomplete {
+            warnings.push(
+                "部分目录或条目无法读取，比对结果可能缺少内容；镜像模式将被阻断，请检查警告详情"
                     .into(),
             );
+        }
+        // 读取错误只影响单个条目时不会阻断备份，但需要在界面上能定位；
+        // 符号链接是主动跳过的，已有单独提示，不混入错误列表。
+        let mut scan_errors: Vec<String> = Vec::new();
+        let mut hard_errors = 0usize;
+        for (tag, side) in [("源", &left), ("目标", &right)] {
+            for (rel, err) in side.errors.iter() {
+                if err.contains("已跳过符号链接") {
+                    continue;
+                }
+                hard_errors += 1;
+                if scan_errors.len() < 20 {
+                    scan_errors.push(format!("{} {}：{}", tag, rel, err));
+                }
+            }
+        }
+        if hard_errors > 0 {
+            warnings.push(format!(
+                "扫描期间发现 {} 处读取错误，相关条目已标记为未比对（可在警告详情中查看）",
+                hard_errors
+            ));
         }
         if !bl.warning.is_empty() {
             warnings.push(bl.warning.clone());
@@ -431,6 +469,11 @@ pub async fn compare(
                 left.skipped_links + right.skipped_links
             ));
         }
+        let target_free_bytes = if tgt_root.is_dir() {
+            platform::free_space(&tgt_root)
+        } else {
+            0
+        };
         let result = CompareResult {
             session_id: volsess.id.clone(),
             source_path: volsess.source_path.clone(),
@@ -443,9 +486,12 @@ pub async fn compare(
             volume_message: vol_msg,
             compare_rule: volsess.compare_rule.clone(),
             warnings,
+            scan_errors,
             scanned_files: left.files.len() + right.files.len(),
             skipped_links: left.skipped_links + right.skipped_links,
+            target_free_bytes,
             aborted,
+            scan_incomplete,
         };
         let _ = handle.emit(
             "scan-progress",
@@ -484,7 +530,14 @@ pub fn cancel_scan(state: State<'_, SharedState>) -> Result<(), String> {
     Ok(())
 }
 
-/// 追加内容校验（PRD 4.5 第 4 条，Q2）：只对选中项计算哈希。
+/// 取消正在执行的备份：在下一项开始前生效，已完成项不回滚。
+#[tauri::command]
+pub fn cancel_backup(state: State<'_, SharedState>) -> Result<(), String> {
+    let g = state.lock().map_err(|e| e.to_string())?;
+    g.backup_cancel.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
 /// 追加内容校验（PRD 4.5 第 4 条，Q2）：只对选中项计算哈希。
 /// 哈希计算可能耗时数分钟，必须放到阻塞线程池，且不得持有全局状态锁。
 #[tauri::command]
@@ -564,6 +617,15 @@ pub async fn execute_backup(
     plan_id: String,
     confirmed: bool,
 ) -> Result<BackupResult, String> {
+    // 先确认没有扫描任务：否则刷新与执行会互相干扰。
+    let cancel = {
+        let g = state.lock().map_err(|e| e.to_string())?;
+        if g.scanning {
+            return Err("正在比对，请等待扫描结束后再执行备份".into());
+        }
+        g.backup_cancel.store(false, Ordering::Relaxed);
+        g.backup_cancel.clone()
+    };
     let plan = {
         let g = state.lock().map_err(|e| e.to_string())?;
         g.plans
@@ -589,22 +651,37 @@ pub async fn execute_backup(
     let data = app_data.clone();
 
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<BackupResult, String> {
-        let mut res = backup::execute_plan(&plan_clone, confirmed, |done, total, rel, status| {
-            let _ = handle.emit(
-                "backup-progress",
-                json!({ "done": done, "total": total, "rel": rel, "status": status }),
-            );
-        })?;
+        // 逐项发出进度事件；文件很多时限制频率，避免事件把 WebView 打满。
+        let mut last_emit = std::time::Instant::now();
+        let mut last_done = 0usize;
+        let mut res = backup::execute_plan(
+            &plan_clone,
+            confirmed,
+            cancel,
+            |done, total, rel, status| {
+                let now = std::time::Instant::now();
+                let due = done <= 1
+                    || done == total
+                    || status != "done"
+                    || done.saturating_sub(last_done) >= 25
+                    || now.duration_since(last_emit).as_millis() >= 120;
+                if !due {
+                    return;
+                }
+                last_done = done;
+                last_emit = now;
+                let _ = handle.emit(
+                    "backup-progress",
+                    json!({ "done": done, "total": total, "rel": rel, "status": status }),
+                );
+            },
+        )?;
         // 基线以执行后的源端全量快照重建：既包含本次写入项，也包含本就已同步的项。
-        // 部分失败/中途暂停时仍需写入已完成项，否则下次会重复整批复制。
+        // 被取消/失败/未处理的计划项会被剔除，避免下次误判为已同步。
         if res.succeeded > 0 {
             let vol = plan_clone.target_volume.clone();
-            let b = backup::rebuild_baseline(prev, &sess_clone, &res, &vol);
-            match backup::save_baseline(
-                &PathBuf::from(&sess_clone.target_path),
-                &data,
-                &b,
-            ) {
+            let b = backup::rebuild_baseline(prev, &sess_clone, &plan_clone, &res, &vol);
+            match backup::save_baseline(&PathBuf::from(&sess_clone.target_path), &data, &b) {
                 Ok(_) => res.baseline_updated = true,
                 Err(e) => {
                     let prefix = if res.aborted_reason.is_empty() {
@@ -615,6 +692,18 @@ pub async fn execute_backup(
                     res.aborted_reason = format!("{}基线写入失败：{}", prefix, e);
                 }
             }
+        }
+        // 自动保存一份执行报告：失败现场不需要用户手动导出才能排查。
+        if let Ok(path) = backup::export_report(&data, &res, &sess_clone) {
+            res.report_path = path;
+        }
+        let _ = backup::prune_reports(&data, backup::REPORT_KEEP_FILES);
+        // 控制版本目录体量；清理失败不影响本次备份结果。
+        if res.succeeded > 0 {
+            let _ = backup::prune_versions(
+                &PathBuf::from(&sess_clone.target_path),
+                backup::VERSION_KEEP_BATCHES,
+            );
         }
         Ok(res)
     })
